@@ -8,11 +8,11 @@ from __future__ import annotations
 import os
 from typing import Literal, Optional
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import service
+from . import counter, service
 from .db import init_db
 
 
@@ -70,6 +70,35 @@ class DeriveIn(Strict):
     keep_row_ids: list[int] = Field(default_factory=list)
     merge_groups: list[list[int]] = Field(default_factory=list)
     created_by: str = "admin"
+
+
+# ---------------- 站点发放后台（单场；不进入公示） ----------------
+
+class StockBatchIn(Strict):
+    material_id: int
+    qty: int = Field(ge=1, description="入库整数件数")
+    plot_ids: list[int] = Field(min_length=1,
+                                description="捐赠方允许发放的地块 id 集合")
+
+
+class ReservationIn(Strict):
+    order_no: str = Field(min_length=1,
+                          description="业务单号；不登记住户姓名或门牌")
+    plot_id: int
+    material_id: int
+    qty: int = Field(ge=1, description="所需件数，须能一次承诺全量")
+
+
+class DeliveryLineIn(Strict):
+    batch_id: int
+    qty: int = Field(ge=1)
+
+
+class DeliveryIn(Strict):
+    delivery_no: str = Field(min_length=1, description="交付号（幂等键）")
+    order_no: str = Field(min_length=1)
+    lines: list[DeliveryLineIn] = Field(min_length=1,
+                                        description="实际使用的批号及各自件数")
 
 
 def create_app(db_path: str) -> FastAPI:
@@ -166,6 +195,61 @@ def create_app(db_path: str) -> FastAPI:
     @app.get("/public/rows/{public_no}")
     def get_public_row(public_no: str):
         return service.public_row_by_no(db, public_no)
+
+    # ---------------- 站点发放后台（单场；仅供后台，不进入公示） ----------------
+    @app.post("/counter/stock-batches", status_code=201)
+    def counter_add_stock(b: StockBatchIn):
+        return counter.create_stock_batch(db, b.material_id, b.qty, b.plot_ids)
+
+    @app.get("/counter/stock-batches")
+    def counter_list_stock():
+        return counter.list_stock_batches(db)
+
+    @app.get("/counter/stock-batches/{batch_id}")
+    def counter_get_stock(batch_id: int):
+        return counter.get_stock_batch(db, batch_id)
+
+    @app.post("/counter/stock-batches/{batch_id}/quarantine")
+    def counter_quarantine(batch_id: int):
+        return counter.set_batch_status(db, batch_id, "quarantined")
+
+    @app.post("/counter/stock-batches/{batch_id}/unquarantine")
+    def counter_unquarantine(batch_id: int):
+        return counter.set_batch_status(db, batch_id, "active")
+
+    @app.post("/counter/reservations", status_code=201)
+    def counter_reserve(r: ReservationIn):
+        return counter.create_reservation(db, r.order_no, r.plot_id,
+                                          r.material_id, r.qty)
+
+    @app.get("/counter/reservations")
+    def counter_list_reservations():
+        return counter.list_reservations(db)
+
+    @app.get("/counter/reservations/{order_no}")
+    def counter_get_reservation(order_no: str):
+        return counter.get_reservation(db, order_no)
+
+    @app.post("/counter/reservations/{order_no}/cancel")
+    def counter_cancel(order_no: str):
+        return counter.cancel_reservation(db, order_no)
+
+    @app.post("/counter/deliveries", status_code=201)
+    def counter_deliver(d: DeliveryIn, response: Response):
+        receipt, replayed = counter.deliver(
+            db, d.delivery_no, d.order_no, [l.model_dump() for l in d.lines])
+        if replayed:
+            response.status_code = 200
+            receipt["idempotent_replay"] = True
+        return receipt
+
+    @app.get("/counter/deliveries")
+    def counter_list_deliveries(order_no: Optional[str] = None):
+        return counter.list_deliveries(db, order_no)
+
+    @app.get("/counter/deliveries/{delivery_no}")
+    def counter_get_delivery(delivery_no: str):
+        return counter.get_delivery(db, delivery_no)
 
     return app
 

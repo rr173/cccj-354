@@ -65,13 +65,42 @@
 使并发发布串行化：两个管理员各自检查通过、合起来违法时，后到者在锁内基于
 先到者**已提交**的行重新检查，因此**最多一个提交**（另一个收到 409）。
 
+## 站点发放后台（单场）
+
+`/counter/*` 是站点单场发放的后台流程（一个共享库存池），沿用地块与物资
+编号。预约、实物库存与交付凭据**仅供后台操作，不进入公示**；预约只登记
+业务单号 + 地块 + 物资 + 件数，**不登记住户姓名或门牌**。
+
+- **入库批号** `stock_batches`：一种物资 + 整数件数 + 捐赠方允许发放的
+  地块集合；`qty_on_hand` 为实物余量，只在交付时扣减。
+- **预约** `reservations`：业务单号唯一。新预约必须能**一次承诺全量**，
+  且保持所有旧预约当前可领量，否则整体拒绝（409，附当前可承诺量）。
+  不同批号可合供一单，预约时无需指定批号。
+- **承诺模型**：每次库存变化（入库 / 隔离 / 解除隔离 / 预约 / 取消 /
+  交付）后，在同一事务内按**预约成功顺序**重算字典序最大可行承诺：
+  先最大化最早一笔的可领件数，再在保持它的前提下最大化下一笔，依此
+  类推；批号归属不落库、允许重新安排。
+- **隔离 / 解除隔离**：只影响后续承诺，不动实存与已交付记录；响应附带
+  当前仍待补货的预约清单。
+- **取消**：只结束未交付部分——已交付保留，可领与待补货归零，释放的
+  库存按顺序补给其他预约。
+- **交付**：分次进行，每次给出实际批号及各自件数。批号必须合格（物资
+  相符、地块在捐赠方允许范围）、有实存且未隔离；总量不超过该单当前
+  可领量。试扣后若任一预约的剩余承诺无法兑现，**整次拒绝并回滚**，
+  柜台可换其他批号重试。成功交付产生可查询凭据并扣减实存。
+- **幂等交付**：`delivery_no` 为幂等键——同一交付号 + 同一预约 + 相同
+  批号数量返回原凭据（HTTP 200）；同一交付号提交其他内容返回 409。
+- **并发**：预约、交付、隔离等全部写操作在单个 `BEGIN IMMEDIATE`
+  事务内完成检查 + 落库，按某个串行次序生效；失败不留部分扣减或承诺。
+
 ## 运行
 
 ```bash
 pip install -r requirements.txt
 uvicorn disclosure.main:app --port 8000        # 数据库路径用 DD_DB_PATH 指定
-python3 -m pytest tests/ -q                    # 16 个端到端测试
-python3 examples/demo.py                       # 场景演示
+python3 -m pytest tests/ -q                    # 34 个端到端测试
+python3 examples/demo.py                       # 公示场景演示
+python3 examples/counter_demo.py               # 站点发放场景演示
 ```
 
 ## API 一览
@@ -88,3 +117,11 @@ python3 examples/demo.py                       # 场景演示
 | POST | `/batches/{id}/derive` | 选部分行 / 合并不重叠行后重提 |
 | GET | `/batches` `/batches/{id}` | 批次列表 / 详情（含拒绝报告） |
 | GET | `/public/rows` `/public/rows/{公开号}` | 公开端：冻结的行与凭证 |
+| POST | `/counter/stock-batches` | 入库批号：物资 + 件数 + 捐赠方允许地块 |
+| GET | `/counter/stock-batches` `/counter/stock-batches/{id}` | 批号列表 / 详情（含实存与隔离状态） |
+| POST | `/counter/stock-batches/{id}/quarantine` `/unquarantine` | 隔离 / 解除隔离（附待补货预约清单） |
+| POST | `/counter/reservations` | 预约（业务单号）；不能全量承诺则 409 |
+| GET | `/counter/reservations` `/counter/reservations/{单号}` | 原约 / 已交付 / 当前可领 / 仍待补货 |
+| POST | `/counter/reservations/{单号}/cancel` | 取消未交付部分，释放库存 |
+| POST | `/counter/deliveries` | 分次交付（幂等键 `delivery_no`），成功给凭据 |
+| GET | `/counter/deliveries` `/counter/deliveries/{交付号}` | 凭据查询（可按单号过滤） |

@@ -74,6 +74,55 @@ CREATE TABLE IF NOT EXISTS version_links (
     version_b   INTEGER NOT NULL,
     PRIMARY KEY (period_id, material_id, plot_id, version_a, version_b)
 );
+
+-- ---------------- 站点单场发放后台（仅供后台操作，不进入公示） ----------------
+
+-- 入库批号：一种物资 + 整数数量 + 捐赠方允许发放的地块集合
+CREATE TABLE IF NOT EXISTS stock_batches (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    material_id INTEGER NOT NULL REFERENCES materials(id),
+    qty_total   INTEGER NOT NULL CHECK (qty_total > 0),
+    qty_on_hand INTEGER NOT NULL CHECK (qty_on_hand >= 0),  -- 实物余量（交付才扣减）
+    status      TEXT NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active', 'quarantined')),
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stock_batch_plots (
+    batch_id INTEGER NOT NULL REFERENCES stock_batches(id),
+    plot_id  INTEGER NOT NULL REFERENCES plots(id),
+    PRIMARY KEY (batch_id, plot_id)
+);
+
+-- 预约：只用业务单号，不登记住户姓名或门牌
+CREATE TABLE IF NOT EXISTS reservations (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,  -- id 升序 = 预约成功顺序
+    order_no      TEXT NOT NULL UNIQUE,
+    plot_id       INTEGER NOT NULL REFERENCES plots(id),
+    material_id   INTEGER NOT NULL REFERENCES materials(id),
+    qty_requested INTEGER NOT NULL CHECK (qty_requested > 0),
+    qty_delivered INTEGER NOT NULL DEFAULT 0 CHECK (qty_delivered >= 0),
+    qty_committed INTEGER NOT NULL DEFAULT 0 CHECK (qty_committed >= 0),
+    status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'cancelled')),
+    created_at    TEXT NOT NULL,
+    cancelled_at  TEXT
+);
+
+-- 交付凭据：delivery_no 为幂等键
+CREATE TABLE IF NOT EXISTS deliveries (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_no TEXT NOT NULL UNIQUE,
+    order_no    TEXT NOT NULL REFERENCES reservations(order_no),
+    total_qty   INTEGER NOT NULL CHECK (total_qty > 0),
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delivery_lines (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id INTEGER NOT NULL REFERENCES deliveries(id),
+    batch_id    INTEGER NOT NULL REFERENCES stock_batches(id),
+    qty         INTEGER NOT NULL CHECK (qty > 0)
+);
 """
 
 
