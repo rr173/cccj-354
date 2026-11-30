@@ -93,14 +93,108 @@
 - **并发**：预约、交付、隔离等全部写操作在单个 `BEGIN IMMEDIATE`
   事务内完成检查 + 落库，按某个串行次序生效；失败不留部分扣减或承诺。
 
+## 专项资金报销结算（`/reimbursement/*`，仅后台）
+
+捐赠方设立专项资金，报销互助站**已交付物资**的费用。本模块只读复用
+`/counter` 的交付凭据作为报销依据，不修改交付/库存/预约，也不进入公示。
+
+### 资助账户与双重占用
+
+- **资助账户** `funding_accounts`：登记预算（整数分）、每件报销金额
+  （整数分）与可报销的物资、地块范围。账户金额分三态：
+  `amount_reserved_cents`（占用中）、`amount_spent_cents`（结案净额累计）、
+  `amount_available_cents = 预算 − 占用 − 已支出`；件数同样分
+  `qty_reserved` / `qty_reimbursed`。
+- **报销单**：指定一个资助账户，每行给出 交付号 + 实际批号 + 本次件数；
+  **费用只由后台计算** = 总件数 × 账户每件金额，调用者传费用字段会被
+  422 拒绝。受理时逐行核验交付凭据真实存在、批号属于该凭据、物资与地块
+  在账户范围内。
+- **件数台账**：同一交付明细（交付号 × 批号）可分次向不同账户报销，
+  但各账户 **占用 + 已报销** 的件数合计不能超过实际交付量。
+- **整单成败**：受理在一个事务内同时占用这些件数和该账户的**足额预算**，
+  件数或预算任一不足即整单拒绝（409，附当前可用量），不留任何部分占用。
+- **撤单**：仅 `accepted` 状态（开付款指令前）可撤，撤单删除台账行并
+  释放全部件数与预算占用；指令开出后撤单返回 409。
+
+### 付款指令
+
+开指令时一次性分配稳定付款号 `PAY-######` 与应付总额（=报销单费用），
+报销单转为 `payment_issued`。**重取同一报销单的指令返回原指令**
+（HTTP 200 + `idempotent_replay`），不会再次占用或产生第二次付款。
+
+### 银行回执与对账状态机
+
+回执通过 `POST /reimbursement/bank-receipts` 交接，`kind` 判别：
+`debit`（扣款，带金额）、`reversal`（冲正，带金额与所指原扣款编号
+`related_receipt_no`）、`closure`（结案，带该付款号下完整扣款/冲正
+回执编号清单 `fact_ids`，零笔给空清单）。
+
+- **乱序**：冲正可以先于它指向的扣款送达；结案也可以先到。缺少结案
+  清单所列回执时状态保持 `open` 继续等待，**不释放任何额度或件数**。
+- **幂等与冲突**：回执编号全局唯一。原样重送可重复接收（HTTP 200，
+  不重复落事实）；同号改内容返回 409。一个付款号只允许一条结案回执。
+- **对账异常**（状态 `exception`，原占用继续保留，财务在
+  `/reimbursement/payments/exceptions` 可见）：
+  - 冲正引用同一付款号以外的回执、或不指向一条扣款；
+  - 每组累计冲正超过所指扣款（一条扣款可分次冲正）；
+  - 所有扣款合计超过指令金额；
+  - 出现结案清单之外的回执；**结案成功后**再传入清单外新事实同样报冲突。
+- **完整有效结案**（`closed_ok`）：以 **扣款减冲正的净额** 入账，
+  释放该单未实际支出的预算（占用预算 − 净额回到可用）。
+  - 净额 **> 0**：整单交付件数全部记为已报销——银行回执无法指定哪
+    几件对应差额；这些件数继续占用交付额度，不能重复申报。
+  - 净额 **= 0**（含零笔结案、全额冲正）：预算全部释放，台账行删除，
+    这些件数允许重新申报。
+
+### 并发
+
+申报、开指令、撤单、接收回执全部在单个 `BEGIN IMMEDIATE` 事务内完成
+检查 + 落库，SQLite 写锁使这些操作按某个可确定的串行次序生效；任何
+失败都整体回滚，绝不多付、多占或提前释放。
+
+### 一笔接收乱序回执后完成报销的用法
+
+设交付凭据 `D-9`（批号 `7`）已交付 4 件，账户 `F1` 每件报销 100 分。
+报销单 `RB-9` 受理后开得付款号 `PAY-000009`，应付 400 分。银行回执
+**乱序到达**（结案最先、冲正先于扣款），按送达顺序依次 POST：
+
+```bash
+# ① 结案先到：列出完整事实，但当前一条都没到 -> open，继续等待、不释放
+curl -X POST .../reimbursement/bank-receipts -d '{"kind":"closure",
+  "receipt_no":"BK-CL","payment_no":"PAY-000009",
+  "fact_ids":["BK-D1","BK-D2","BK-R1"]}'
+
+# ② 冲正先于它指向的扣款 BK-D2 送达（50 分）-> 仍 open
+curl -X POST .../reimbursement/bank-receipts -d '{"kind":"reversal",
+  "receipt_no":"BK-R1","payment_no":"PAY-000009",
+  "amount_cents":50,"related_receipt_no":"BK-D2"}'
+
+# ③ 第一条扣款 300 分 -> 仍 open（清单里的 BK-D2 未到）
+curl -X POST .../reimbursement/bank-receipts -d '{"kind":"debit",
+  "receipt_no":"BK-D1","payment_no":"PAY-000009","amount_cents":300}'
+
+# ④ 最后一条扣款 100 分到达，事实齐备且全部合法 -> closed_ok
+#    净额 = 300 + 100 − 50 = 350 分；4 件全部已报销，50 分预算释放
+curl -X POST .../reimbursement/bank-receipts -d '{"kind":"debit",
+  "receipt_no":"BK-D2","payment_no":"PAY-000009","amount_cents":100}'
+
+curl .../reimbursement/payments/PAY-000009
+# -> reconciliation_status="closed_ok", net_amount_cents=350
+```
+
+同号回执原样重送返回 HTTP 200（幂等）；同号改内容返回 409；结案后再
+传清单外新事实，付款转为 `exception` 并出现在异常看板，原入账不回滚。
+完整脚本见 `python3 examples/reimbursement_demo.py`。
+
 ## 运行
 
 ```bash
 pip install -r requirements.txt
 uvicorn disclosure.main:app --port 8000        # 数据库路径用 DD_DB_PATH 指定
-python3 -m pytest tests/ -q                    # 34 个端到端测试
+python3 -m pytest tests/ -q                    # 62 个端到端测试
 python3 examples/demo.py                       # 公示场景演示
 python3 examples/counter_demo.py               # 站点发放场景演示
+python3 examples/reimbursement_demo.py         # 报销结算与乱序回执演示
 ```
 
 ## API 一览
@@ -125,3 +219,12 @@ python3 examples/counter_demo.py               # 站点发放场景演示
 | POST | `/counter/reservations/{单号}/cancel` | 取消未交付部分，释放库存 |
 | POST | `/counter/deliveries` | 分次交付（幂等键 `delivery_no`），成功给凭据 |
 | GET | `/counter/deliveries` `/counter/deliveries/{交付号}` | 凭据查询（可按单号过滤） |
+| POST | `/reimbursement/accounts` | 登记资助账户：预算/每件金额（整数分）+ 可报销物资、地块 |
+| GET | `/reimbursement/accounts` `/reimbursement/accounts/{id}` | 账户列表/详情（占用、已支出、可用金额与件数） |
+| POST | `/reimbursement/claims` | 受理报销单（交付号+实际批号+件数；费用后台计算，双重占用，不足整单拒） |
+| GET | `/reimbursement/claims` `/reimbursement/claims/{单号}` | 报销单查询（可按账户过滤） |
+| POST | `/reimbursement/claims/{单号}/cancel` | 开指令前撤单，释放全部件数与预算占用 |
+| POST | `/reimbursement/claims/{单号}/payment` | 开/重取稳定付款指令（重取 200 幂等，不二次付款） |
+| POST | `/reimbursement/bank-receipts` | 接收扣款/冲正/结案回执（乱序、幂等；同号改内容 409） |
+| GET | `/reimbursement/payments` `/reimbursement/payments/{付款号}` | 付款结案状态与全部回执（可按状态过滤） |
+| GET | `/reimbursement/payments/exceptions` | 对账异常看板（异常期间原占用保留） |

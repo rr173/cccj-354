@@ -123,6 +123,98 @@ CREATE TABLE IF NOT EXISTS delivery_lines (
     batch_id    INTEGER NOT NULL REFERENCES stock_batches(id),
     qty         INTEGER NOT NULL CHECK (qty > 0)
 );
+
+-- ---------------- 专项资金报销结算（仅供后台操作，不进入公示） ----------------
+
+-- 资助账户：整数分预算、每件报销金额，以及可报销的物资/地块范围
+CREATE TABLE IF NOT EXISTS funding_accounts (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    code                 TEXT NOT NULL UNIQUE,
+    budget_cents         INTEGER NOT NULL CHECK (budget_cents > 0),
+    per_item_cents       INTEGER NOT NULL CHECK (per_item_cents > 0),
+    -- 占用中（受理后到结案/撤单前）的件数与预算；已支出为结案净额累计
+    qty_reserved         INTEGER NOT NULL DEFAULT 0 CHECK (qty_reserved >= 0),
+    qty_reimbursed       INTEGER NOT NULL DEFAULT 0 CHECK (qty_reimbursed >= 0),
+    amount_reserved_cents INTEGER NOT NULL DEFAULT 0 CHECK (amount_reserved_cents >= 0),
+    amount_spent_cents   INTEGER NOT NULL DEFAULT 0 CHECK (amount_spent_cents >= 0),
+    created_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS funding_account_materials (
+    account_id  INTEGER NOT NULL REFERENCES funding_accounts(id),
+    material_id INTEGER NOT NULL REFERENCES materials(id),
+    PRIMARY KEY (account_id, material_id)
+);
+
+CREATE TABLE IF NOT EXISTS funding_account_plots (
+    account_id INTEGER NOT NULL REFERENCES funding_accounts(id),
+    plot_id    INTEGER NOT NULL REFERENCES plots(id),
+    PRIMARY KEY (account_id, plot_id)
+);
+
+-- 报销单：费用（整数分）只由后台按 总件数 × 账户每件金额 计算
+CREATE TABLE IF NOT EXISTS reimbursement_claims (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_no          TEXT NOT NULL UNIQUE,
+    account_id        INTEGER NOT NULL REFERENCES funding_accounts(id),
+    status            TEXT NOT NULL DEFAULT 'accepted'
+                      CHECK (status IN ('accepted', 'payment_issued',
+                                        'cancelled', 'closed')),
+    total_qty         INTEGER NOT NULL CHECK (total_qty > 0),
+    amount_cents      INTEGER NOT NULL CHECK (amount_cents > 0),
+    payment_no        TEXT UNIQUE,           -- 开指令时分配，稳定不变
+    net_amount_cents  INTEGER,                -- 结案净额（扣款减冲正）
+    created_at        TEXT NOT NULL,
+    payment_issued_at TEXT,
+    cancelled_at      TEXT,
+    closed_at         TEXT
+);
+
+-- 报销明细：以交付凭据为依据；行本身即件数台账
+-- （受理/在途/异常期间=占用；净额为正结案后=已报销；撤单或净额为零结案时删除）
+CREATE TABLE IF NOT EXISTS claim_lines (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id    INTEGER NOT NULL REFERENCES reimbursement_claims(id),
+    delivery_no TEXT NOT NULL REFERENCES deliveries(delivery_no),
+    batch_id    INTEGER NOT NULL REFERENCES stock_batches(id),  -- 实际批号
+    qty         INTEGER NOT NULL CHECK (qty > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_claim_lines_delivery
+    ON claim_lines(delivery_no, batch_id);
+
+-- 付款指令的对账状态：一个付款号一行，开指令时创建
+CREATE TABLE IF NOT EXISTS payment_reconciliations (
+    payment_no               TEXT PRIMARY KEY,
+    claim_id                 INTEGER NOT NULL REFERENCES reimbursement_claims(id),
+    instruction_amount_cents INTEGER NOT NULL CHECK (instruction_amount_cents > 0),
+    -- open=事实收集中（含结案先到、等待缺失回执）；exception=对账异常，占用保留；
+    -- closed_ok=完整有效结案，已按净额入账
+    status                   TEXT NOT NULL DEFAULT 'open'
+                             CHECK (status IN ('open', 'exception', 'closed_ok')),
+    exception_reasons        TEXT NOT NULL DEFAULT '[]',
+    closure_receipt_no       TEXT,
+    closure_fact_ids         TEXT,           -- 结案清单（规范排序后的 JSON）
+    net_amount_cents         INTEGER,
+    issued_at                TEXT NOT NULL,
+    closed_at                TEXT
+);
+
+-- 银行回执：编号唯一；content 为语义字段的规范 JSON，用于同号改内容冲突判定
+CREATE TABLE IF NOT EXISTS bank_receipts (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_no          TEXT NOT NULL UNIQUE,
+    payment_no          TEXT NOT NULL,
+    kind                TEXT NOT NULL CHECK (kind IN ('debit', 'reversal', 'closure')),
+    amount_cents        INTEGER CHECK (amount_cents IS NULL OR amount_cents > 0),
+    related_receipt_no  TEXT,                -- 冲正指向的原扣款编号（可晚于冲正送达）
+    fact_ids            TEXT NOT NULL DEFAULT '[]',  -- 结案清单 JSON
+    content             TEXT NOT NULL,       -- 规范语义内容（同号改内容即冲突）
+    received_at         TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bank_receipts_payment
+    ON bank_receipts(payment_no);
 """
 
 

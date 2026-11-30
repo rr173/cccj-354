@@ -6,13 +6,13 @@
 from __future__ import annotations
 
 import os
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional, Union
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import counter, service
+from . import counter, reimbursement, service
 from .db import init_db
 
 
@@ -99,6 +99,58 @@ class DeliveryIn(Strict):
     order_no: str = Field(min_length=1)
     lines: list[DeliveryLineIn] = Field(min_length=1,
                                         description="实际使用的批号及各自件数")
+
+
+# ---------------- 专项资金报销结算（仅供后台；不进入公示） ----------------
+
+class FundingAccountIn(Strict):
+    code: str = Field(min_length=1)
+    budget_cents: int = Field(ge=1, description="预算，整数分")
+    per_item_cents: int = Field(ge=1, description="每件报销金额，整数分")
+    material_ids: list[int] = Field(min_length=1, description="可报销物资 id")
+    plot_ids: list[int] = Field(min_length=1, description="可报销地块 id")
+
+
+class ClaimLineIn(Strict):
+    delivery_no: str = Field(min_length=1, description="交付号（报销依据）")
+    batch_id: int = Field(description="交付凭据上的实际批号")
+    qty: int = Field(ge=1, description="本次报销件数")
+
+
+class ClaimIn(Strict):
+    claim_no: str = Field(min_length=1)
+    account_id: int
+    lines: list[ClaimLineIn] = Field(min_length=1)
+    # 费用字段故意不接受：每张单的费用由后台按 总件数×每件金额 计算
+
+
+class DebitReceiptIn(Strict):
+    kind: Literal["debit"]
+    receipt_no: str = Field(min_length=1, description="银行回执唯一编号")
+    payment_no: str = Field(min_length=1)
+    amount_cents: int = Field(ge=1)
+
+
+class ReversalReceiptIn(Strict):
+    kind: Literal["reversal"]
+    receipt_no: str = Field(min_length=1)
+    payment_no: str = Field(min_length=1)
+    amount_cents: int = Field(ge=1)
+    related_receipt_no: str = Field(min_length=1,
+                                    description="冲正所指原扣款的回执编号（可先于扣款送达）")
+
+
+class ClosureReceiptIn(Strict):
+    kind: Literal["closure"]
+    receipt_no: str = Field(min_length=1)
+    payment_no: str = Field(min_length=1)
+    fact_ids: list[str] = Field(description="该付款号下完整的扣款、冲正回执编号；零笔给空清单")
+
+
+BankReceiptIn = Annotated[
+    Union[DebitReceiptIn, ReversalReceiptIn, ClosureReceiptIn],
+    Field(discriminator="kind"),
+]
 
 
 def create_app(db_path: str) -> FastAPI:
@@ -250,6 +302,66 @@ def create_app(db_path: str) -> FastAPI:
     @app.get("/counter/deliveries/{delivery_no}")
     def counter_get_delivery(delivery_no: str):
         return counter.get_delivery(db, delivery_no)
+
+    # ---------------- 专项资金报销结算（仅供后台，不进入公示） ----------------
+    @app.post("/reimbursement/accounts", status_code=201)
+    def rb_create_account(a: FundingAccountIn):
+        return reimbursement.create_funding_account(
+            db, a.code, a.budget_cents, a.per_item_cents,
+            a.material_ids, a.plot_ids)
+
+    @app.get("/reimbursement/accounts")
+    def rb_list_accounts():
+        return reimbursement.list_funding_accounts(db)
+
+    @app.get("/reimbursement/accounts/{account_id}")
+    def rb_get_account(account_id: int):
+        return reimbursement.get_funding_account(db, account_id)
+
+    @app.post("/reimbursement/claims", status_code=201)
+    def rb_create_claim(c: ClaimIn):
+        return reimbursement.create_claim(
+            db, c.claim_no, c.account_id, [l.model_dump() for l in c.lines])
+
+    @app.get("/reimbursement/claims")
+    def rb_list_claims(account_id: Optional[int] = None):
+        return reimbursement.list_claims(db, account_id)
+
+    @app.get("/reimbursement/claims/{claim_no}")
+    def rb_get_claim(claim_no: str):
+        return reimbursement.get_claim(db, claim_no)
+
+    @app.post("/reimbursement/claims/{claim_no}/cancel")
+    def rb_cancel_claim(claim_no: str):
+        return reimbursement.cancel_claim(db, claim_no)
+
+    @app.post("/reimbursement/claims/{claim_no}/payment", status_code=201)
+    def rb_issue_payment(claim_no: str, response: Response):
+        instruction, replayed = reimbursement.issue_payment(db, claim_no)
+        if replayed:
+            response.status_code = 200
+            instruction["idempotent_replay"] = True
+        return instruction
+
+    @app.post("/reimbursement/bank-receipts", status_code=201)
+    def rb_receive_receipt(r: BankReceiptIn, response: Response):
+        result, replayed = reimbursement.receive_receipt(db, r.model_dump())
+        if replayed:
+            response.status_code = 200
+            result["idempotent_replay"] = True
+        return result
+
+    @app.get("/reimbursement/payments")
+    def rb_list_payments(status: Optional[str] = None):
+        return reimbursement.list_payments(db, status)
+
+    @app.get("/reimbursement/payments/exceptions")
+    def rb_list_exceptions():
+        return reimbursement.list_exceptions(db)
+
+    @app.get("/reimbursement/payments/{payment_no}")
+    def rb_get_payment(payment_no: str):
+        return reimbursement.get_payment(db, payment_no)
 
     return app
 
