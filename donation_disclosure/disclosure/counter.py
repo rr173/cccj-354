@@ -26,6 +26,7 @@ from collections import deque
 
 from .db import connect
 from .service import ServiceError, _get, _now
+from . import trace
 
 _INF = 1 << 60
 
@@ -100,7 +101,12 @@ class _Dinic:
 # ---------------------------------------------------------------- 承诺重算
 
 def _active_batches(conn) -> list[tuple[int, int, int, set[int]]]:
-    """(batch_id, material_id, 实存, 允许地块集合)；仅未隔离且有实存的批号。"""
+    """(batch_id, material_id, 当前可发放件数, 允许地块集合)。
+
+    仅未隔离且有可发放位置/实存的批号。追溯批按“现存位置 − 召回停发位置”
+    的区间总量计算，普通批仍用 qty_on_hand。
+    """
+    recalls = trace.active_recall_map(conn)
     out = []
     for r in conn.execute(
         "SELECT * FROM stock_batches WHERE status='active' AND qty_on_hand > 0 "
@@ -112,7 +118,12 @@ def _active_batches(conn) -> list[tuple[int, int, int, set[int]]]:
                 "SELECT plot_id FROM stock_batch_plots WHERE batch_id=?", (r["id"],)
             )
         }
-        out.append((r["id"], r["material_id"], r["qty_on_hand"], plots))
+        if r["traceable"]:
+            qty = trace.distributable_qty(conn, r["id"], recalls)
+        else:
+            qty = r["qty_on_hand"]
+        if qty > 0:
+            out.append((r["id"], r["material_id"], qty, plots))
     return out
 
 
@@ -202,25 +213,47 @@ def _batch_view(conn, row) -> dict:
             (row["id"],),
         )
     ]
-    return {
+    view = {
         "id": row["id"],
         "material_id": row["material_id"],
         "qty_total": row["qty_total"],
         "qty_on_hand": row["qty_on_hand"],
         "plot_ids": plots,
         "status": row["status"],
+        "traceable": bool(row["traceable"]),
+        "batch_no": row["batch_no"],
+        "pack_id": row["pack_id"],
         "created_at": row["created_at"],
     }
+    if row["traceable"]:
+        present = trace.present_intervals(conn, row["id"])
+        blocked = trace.blocked_present(conn, row["id"])
+        available = trace.subtract(present, blocked)
+        view["present_positions"] = [list(x) for x in present]
+        view["recall_suspended_positions"] = [list(x) for x in blocked]
+        view["distributable_positions"] = [list(x) for x in available]
+        view["qty_distributable"] = trace.total(available)
+    return view
 
 
 def _receipt(conn, d) -> dict:
-    lines = [
-        {"batch_id": l["batch_id"], "qty": l["qty"]}
-        for l in conn.execute(
-            "SELECT batch_id, qty FROM delivery_lines WHERE delivery_id=? ORDER BY id",
-            (d["id"],),
-        )
-    ]
+    lines = []
+    for l in conn.execute(
+        "SELECT id, batch_id, qty FROM delivery_lines WHERE delivery_id=? ORDER BY id",
+        (d["id"],),
+    ):
+        line = {"batch_id": l["batch_id"], "qty": l["qty"]}
+        pos = [
+            [p["pos_start"], p["pos_end"]]
+            for p in conn.execute(
+                "SELECT pos_start, pos_end FROM delivery_line_positions "
+                "WHERE delivery_id=? AND batch_id=? ORDER BY pos_start",
+                (d["id"], l["batch_id"]),
+            )
+        ]
+        if pos:
+            line["positions"] = pos          # 追溯批：实际交付的位置区间
+        lines.append(line)
     return {
         "delivery_no": d["delivery_no"],
         "order_no": d["order_no"],
@@ -244,8 +277,13 @@ def _backordered_orders(conn) -> list[dict]:
 
 # ---------------------------------------------------------------- 入库批号
 
-def create_stock_batch(db_path, material_id: int, qty: int, plot_ids: list[int]) -> dict:
-    """登记入库批号：一种物资、整数数量、捐赠方允许发放的地块集合。"""
+def create_stock_batch(db_path, material_id: int, qty: int, plot_ids: list[int],
+                       traceable: bool = False) -> dict:
+    """登记入库批号：一种物资、整数数量、捐赠方允许发放的地块集合。
+
+    traceable=True 时启用追溯：每件物资获得 1..qty 的批内位置号，
+    来源为自身（最初入库批）。
+    """
     if qty < 1:
         raise ServiceError(400, "入库数量必须为正整数")
     plots = sorted(set(plot_ids))
@@ -258,9 +296,10 @@ def create_stock_batch(db_path, material_id: int, qty: int, plot_ids: list[int])
             _get(conn, "plots", p)
         with _tx(conn):
             cur = conn.execute(
-                "INSERT INTO stock_batches(material_id, qty_total, qty_on_hand, created_at) "
-                "VALUES (?,?,?,?)",
-                (material_id, qty, qty, _now()),
+                "INSERT INTO stock_batches"
+                "(material_id, qty_total, qty_on_hand, traceable, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (material_id, qty, qty, int(traceable), _now()),
             )
             batch_id = cur.lastrowid
             for p in plots:
@@ -268,6 +307,8 @@ def create_stock_batch(db_path, material_id: int, qty: int, plot_ids: list[int])
                     "INSERT INTO stock_batch_plots(batch_id, plot_id) VALUES (?,?)",
                     (batch_id, p),
                 )
+            if traceable:
+                trace.init_trace(conn, batch_id, qty)
             _recommit(conn)  # 新库存可能补上旧预约的待补货
         return get_stock_batch(db_path, batch_id)
     finally:
@@ -444,6 +485,8 @@ def deliver(db_path, delivery_no: str, order_no: str,
                 raise ServiceError(400, "交付明细不能为空")
 
             seen: set[int] = set()
+            recalls = trace.active_recall_map(conn)
+            taken: list[list[tuple[int, int]]] = []   # 与 lines 对应的实际位置区间
             for l in lines:
                 bid, q = l["batch_id"], l["qty"]
                 if q < 1:
@@ -468,9 +511,22 @@ def deliver(db_path, delivery_no: str, order_no: str,
                 }
                 if r["plot_id"] not in plots:
                     raise ServiceError(400, f"批号 {bid} 的捐赠方未允许发放到预约地块")
-                if q > b["qty_on_hand"]:
-                    raise ServiceError(
-                        409, f"批号 {bid} 实存不足：现存 {b['qty_on_hand']}，欲取 {q}")
+                if b["traceable"]:
+                    # 只能从当前可发放位置按位置号升序取货
+                    got = trace.take_prefix(conn, bid, q, recalls)
+                    if got is None:
+                        raise ServiceError(409, {
+                            "detail": f"批号 {bid} 可发放位置不足（召回停发的位置不能交付）",
+                            "batch_id": bid,
+                            "qty_distributable": trace.distributable_qty(conn, bid, recalls),
+                            "qty_wanted": q,
+                        })
+                    taken.append(got)
+                else:
+                    taken.append([])
+                    if q > b["qty_on_hand"]:
+                        raise ServiceError(
+                            409, f"批号 {bid} 实存不足：现存 {b['qty_on_hand']}，欲取 {q}")
 
             total = sum(l["qty"] for l in lines)
             if total > r["qty_committed"]:
@@ -489,11 +545,17 @@ def deliver(db_path, delivery_no: str, order_no: str,
             promise[r["id"]] -= total
 
             # 试扣实存、记交付量，事务内重算承诺；违反任一剩余承诺则整体回滚
-            for l in lines:
-                conn.execute(
-                    "UPDATE stock_batches SET qty_on_hand = qty_on_hand - ? WHERE id=?",
-                    (l["qty"], l["batch_id"]),
-                )
+            for l, got in zip(lines, taken):
+                bid = l["batch_id"]
+                b = conn.execute(
+                    "SELECT traceable FROM stock_batches WHERE id=?", (bid,)
+                ).fetchone()
+                if b["traceable"]:
+                    trace.remove_present(conn, bid, got)   # 位置号保持原值
+                else:
+                    conn.execute(
+                        "UPDATE stock_batches SET qty_on_hand = qty_on_hand - ? "
+                        "WHERE id=?", (l["qty"], bid))
             conn.execute(
                 "UPDATE reservations SET qty_delivered = qty_delivered + ? WHERE id=?",
                 (total, r["id"]),
@@ -517,11 +579,17 @@ def deliver(db_path, delivery_no: str, order_no: str,
                 (delivery_no, order_no, total, _now()),
             )
             delivery_id = cur.lastrowid
-            for l in lines:
+            for l, got in zip(lines, taken):
                 conn.execute(
                     "INSERT INTO delivery_lines(delivery_id, batch_id, qty) VALUES (?,?,?)",
                     (delivery_id, l["batch_id"], l["qty"]),
                 )
+                for a, b in got:
+                    conn.execute(
+                        "INSERT INTO delivery_line_positions"
+                        "(delivery_id, batch_id, pos_start, pos_end) VALUES (?,?,?,?)",
+                        (delivery_id, l["batch_id"], a, b),
+                    )
             receipt = _receipt(conn, conn.execute(
                 "SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone())
         return receipt, False

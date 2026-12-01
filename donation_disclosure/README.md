@@ -93,6 +93,75 @@
 - **并发**：预约、交付、隔离等全部写操作在单个 `BEGIN IMMEDIATE`
   事务内完成检查 + 落库，按某个串行次序生效；失败不留部分扣减或承诺。
 
+## 配箱后的定向召回后台（`/counter/packs`、`/counter/recalls`）
+
+互助站常把同类物资拆开、跨批配箱再发放。捐赠方后来只召回**原批的一段**时，
+站点需精确停发实际受影响的件数，并找出已领走这些物资的交付单。
+
+### 追溯入库与位置号
+
+`POST /counter/stock-batches` 可带 `traceable=true`。追溯批的每件物资有从
+`1` 到入库件数的**批内位置号**；未启用追溯的批号照常使用，既有交付凭据与
+报销关系不受影响。
+
+### 配箱
+
+`POST /counter/packs` 从多个**同类追溯批**按登记顺序取闭区间，装入一个新箱：
+
+```json
+{"pack_no":"PK-1",
+ "lines":[{"batch_id":1,"pos_start":1,"pos_end":4},
+          {"batch_id":2,"pos_start":6,"pos_end":8}],
+ "batch_no":"BOX-1"}
+```
+
+- 新箱有自己的批号和从 1 开始的位置号，可继续被拆分；`batch_no` 缺省用配箱单号。
+- 只允许取**当时可发放**的位置（未隔离、未被移走、未被召回停发）；同一位置
+  只能取一次；成功后货从来源批移到新箱，**位置号保持原值**（部分移库/交付后
+  仍可据此定位）。
+- 新箱适用各来源批号允许发放地块的**交集**；交集为空则整单拒绝（409）。
+- 若配箱（地块范围收窄）会使任一现有预约的可领量下降，**整单拒绝并回滚**。
+- `pack_no` 为幂等键：同号同内容返回原结果（HTTP 200 +
+  `idempotent_replay`），同号改内容返回 409。
+
+### 召回
+
+`POST /counter/recalls` 指定唯一通知号、**最初入库批**和该批的一个位置闭区间：
+
+```json
+{"notice_no":"RC-1","origin_batch_id":1,"pos_start":2,"pos_end":8}
+```
+
+- 命中该最初入库批及其**所有配箱衍生新箱**中仍现存的位置，这些位置停止发放
+  和配箱。回执给出 `affected_batches`（现存批号 + 本批位置区间）与
+  `affected_deliveries`（已领走命中位置的交付号、对应件数及位置）；
+  两者按查询时的数据实时计算。`status` 为 `lifted` 的通知仍可查看其命中
+  范围，但不再停发任何位置。
+- 开启/解除通知时在同一事务内沿用柜台规则重算全部预约可领量
+  （`backordered_orders` 给出仍待补货的预约）。
+- 多张通知可以重叠：解除一张后，仍受其他通知约束的位置继续停发
+  （`POST /counter/recalls/{通知号}/lift`）。柜台原有的整批隔离独立生效，
+  与召回互不影响。
+- 已交付的位置不在“现存”，不会被停发，也不会在解除后复现；`notice_no`
+  幂等，同号改内容返回 409。
+- 召回必须指向最初入库批（`pack_id` 为空的追溯批），不能指向配箱新箱。
+
+### 追溯批的交付
+
+交付时从该批**当前可发位置按位置号升序**取货；凭据的每行附
+`positions`（实际交付的位置闭区间），可查。停发位置不会被交付。
+
+### 规模与并发
+
+位置始终以闭区间登记与运算（存在集合、召回停发集合、升序取货、来源映射
+切片），录入、处理和存储开销以区间数与实际操作次数为单位，**不随单段件数
+逐件增长**（示例：百万件连续批次仍只有常数条区间记录）。
+
+配箱、交付、召回全部写操作在单个 `BEGIN IMMEDIATE` 事务内完成检查 + 落库，
+按某个串行次序生效；失败的操作不留部分移库、交付或停发。
+
+完整示例见 `python3 examples/recall_demo.py`。
+
 ## 专项资金报销结算（`/reimbursement/*`，仅后台）
 
 捐赠方设立专项资金，报销互助站**已交付物资**的费用。本模块只读复用
@@ -191,9 +260,10 @@ curl .../reimbursement/payments/PAY-000009
 ```bash
 pip install -r requirements.txt
 uvicorn disclosure.main:app --port 8000        # 数据库路径用 DD_DB_PATH 指定
-python3 -m pytest tests/ -q                    # 62 个端到端测试
+python3 -m pytest tests/ -q                    # 84 个端到端测试
 python3 examples/demo.py                       # 公示场景演示
 python3 examples/counter_demo.py               # 站点发放场景演示
+python3 examples/recall_demo.py                # 配箱与定向召回演示
 python3 examples/reimbursement_demo.py         # 报销结算与乱序回执演示
 ```
 
@@ -211,14 +281,19 @@ python3 examples/reimbursement_demo.py         # 报销结算与乱序回执演�
 | POST | `/batches/{id}/derive` | 选部分行 / 合并不重叠行后重提 |
 | GET | `/batches` `/batches/{id}` | 批次列表 / 详情（含拒绝报告） |
 | GET | `/public/rows` `/public/rows/{公开号}` | 公开端：冻结的行与凭证 |
-| POST | `/counter/stock-batches` | 入库批号：物资 + 件数 + 捐赠方允许地块 |
+| POST | `/counter/stock-batches` | 入库批号：物资 + 件数 + 捐赠方允许地块（可 `traceable`） |
 | GET | `/counter/stock-batches` `/counter/stock-batches/{id}` | 批号列表 / 详情（含实存与隔离状态） |
 | POST | `/counter/stock-batches/{id}/quarantine` `/unquarantine` | 隔离 / 解除隔离（附待补货预约清单） |
 | POST | `/counter/reservations` | 预约（业务单号）；不能全量承诺则 409 |
 | GET | `/counter/reservations` `/counter/reservations/{单号}` | 原约 / 已交付 / 当前可领 / 仍待补货 |
 | POST | `/counter/reservations/{单号}/cancel` | 取消未交付部分，释放库存 |
-| POST | `/counter/deliveries` | 分次交付（幂等键 `delivery_no`），成功给凭据 |
+| POST | `/counter/deliveries` | 分次交付（幂等键 `delivery_no`），成功给凭据；追溯批附实际位置 |
 | GET | `/counter/deliveries` `/counter/deliveries/{交付号}` | 凭据查询（可按单号过滤） |
+| POST | `/counter/packs` | 配箱（幂等键 `pack_no`）：跨追溯批取位置区间装入新箱 |
+| GET | `/counter/packs` `/counter/packs/{配箱单号}` | 配箱记录查询 |
+| POST | `/counter/recalls` | 召回通知（幂等键 `notice_no`）：按最初入库批位置区间停发 |
+| GET | `/counter/recalls` `/counter/recalls/{通知号}` | 通知详情（受影响现存批号/位置、交付号/件数） |
+| POST | `/counter/recalls/{通知号}/lift` | 解除通知；仍受其他重叠通知约束的位置继续停发 |
 | POST | `/reimbursement/accounts` | 登记资助账户：预算/每件金额（整数分）+ 可报销物资、地块 |
 | GET | `/reimbursement/accounts` `/reimbursement/accounts/{id}` | 账户列表/详情（占用、已支出、可用金额与件数） |
 | POST | `/reimbursement/claims` | 受理报销单（交付号+实际批号+件数；费用后台计算，双重占用，不足整单拒） |

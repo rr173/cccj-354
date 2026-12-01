@@ -85,7 +85,66 @@ CREATE TABLE IF NOT EXISTS stock_batches (
     qty_on_hand INTEGER NOT NULL CHECK (qty_on_hand >= 0),  -- 实物余量（交付才扣减）
     status      TEXT NOT NULL DEFAULT 'active'
                 CHECK (status IN ('active', 'quarantined')),
+    -- 追溯批：位置号 1..qty_total；配箱产生的新箱也总是追溯批
+    traceable   INTEGER NOT NULL DEFAULT 0,
+    batch_no    TEXT,             -- 新箱的批号（= 配箱单号）；普通入库为空
+    pack_id     INTEGER,          -- 若本批是某次配箱产生的新箱
     created_at  TEXT NOT NULL
+);
+
+-- 追溯批的“现存位置”区间（移库/交付只从区间中扣除，位置号保持原值）
+CREATE TABLE IF NOT EXISTS stock_batch_positions (
+    batch_id  INTEGER NOT NULL REFERENCES stock_batches(id),
+    pos_start INTEGER NOT NULL CHECK (pos_start >= 1),
+    pos_end   INTEGER NOT NULL CHECK (pos_end >= pos_start),
+    PRIMARY KEY (batch_id, pos_start)
+);
+
+-- 来源映射：本批位置 [pos_start,pos_end] 对应最初入库批 root 的
+-- [root_start,root_end]（分段线性，配箱后不再改写）
+CREATE TABLE IF NOT EXISTS trace_segments (
+    batch_id      INTEGER NOT NULL REFERENCES stock_batches(id),
+    pos_start     INTEGER NOT NULL CHECK (pos_start >= 1),
+    pos_end       INTEGER NOT NULL CHECK (pos_end >= pos_start),
+    root_batch_id INTEGER NOT NULL REFERENCES stock_batches(id),
+    root_start    INTEGER NOT NULL CHECK (root_start >= 1),
+    root_end      INTEGER NOT NULL CHECK (root_end >= root_start),
+    PRIMARY KEY (batch_id, pos_start)
+);
+
+-- 配箱单：pack_no 为幂等键；content 为规范化的取货明细（含顺序）
+CREATE TABLE IF NOT EXISTS packs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    pack_no      TEXT NOT NULL UNIQUE,
+    material_id  INTEGER NOT NULL REFERENCES materials(id),
+    content      TEXT NOT NULL,
+    qty_total    INTEGER NOT NULL CHECK (qty_total > 0),
+    new_batch_id INTEGER NOT NULL REFERENCES stock_batches(id),
+    created_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pack_lines (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    pack_id         INTEGER NOT NULL REFERENCES packs(id),
+    seq             INTEGER NOT NULL,
+    source_batch_id INTEGER NOT NULL REFERENCES stock_batches(id),
+    pos_start       INTEGER NOT NULL,
+    pos_end         INTEGER NOT NULL,
+    new_pos_start   INTEGER NOT NULL,
+    new_pos_end     INTEGER NOT NULL
+);
+
+-- 召回通知：唯一通知号 + 最初入库批 + 该批位置区间；状态 active/lifted
+CREATE TABLE IF NOT EXISTS recall_notices (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    notice_no       TEXT NOT NULL UNIQUE,
+    origin_batch_id INTEGER NOT NULL REFERENCES stock_batches(id),
+    pos_start       INTEGER NOT NULL CHECK (pos_start >= 1),
+    pos_end         INTEGER NOT NULL CHECK (pos_end >= pos_start),
+    status          TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'lifted')),
+    created_at      TEXT NOT NULL,
+    lifted_at       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS stock_batch_plots (
@@ -123,6 +182,18 @@ CREATE TABLE IF NOT EXISTS delivery_lines (
     batch_id    INTEGER NOT NULL REFERENCES stock_batches(id),
     qty         INTEGER NOT NULL CHECK (qty > 0)
 );
+
+-- 追溯批交付行实际取到的位置区间（普通批不登记）
+CREATE TABLE IF NOT EXISTS delivery_line_positions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id INTEGER NOT NULL REFERENCES deliveries(id),
+    batch_id    INTEGER NOT NULL REFERENCES stock_batches(id),
+    pos_start   INTEGER NOT NULL,
+    pos_end     INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_line_positions_batch
+    ON delivery_line_positions(batch_id, pos_start);
 
 -- ---------------- 专项资金报销结算（仅供后台操作，不进入公示） ----------------
 
@@ -232,5 +303,27 @@ def init_db(db_path: str) -> None:
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
     finally:
         conn.close()
+
+
+# 旧库补齐：CREATE TABLE IF NOT EXISTS 不会给既有表新增列。
+_MIGRATIONS = {
+    "stock_batches": [
+        ("traceable", "INTEGER NOT NULL DEFAULT 0"),
+        ("batch_no", "TEXT"),
+        ("pack_id", "INTEGER"),
+    ],
+    "delivery_lines": [
+        ("positions", "TEXT"),
+    ],
+}
+
+
+def _migrate(conn) -> None:
+    for table, columns in _MIGRATIONS.items():
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in columns:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")

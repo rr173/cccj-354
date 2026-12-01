@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import counter, reimbursement, service
+from . import counter, recall, reimbursement, service
 from .db import init_db
 
 
@@ -79,6 +79,29 @@ class StockBatchIn(Strict):
     qty: int = Field(ge=1, description="入库整数件数")
     plot_ids: list[int] = Field(min_length=1,
                                 description="捐赠方允许发放的地块 id 集合")
+    traceable: bool = Field(default=False,
+                            description="启用追溯：每件获得 1..qty 的批内位置号")
+
+
+class PackLineIn(Strict):
+    batch_id: int = Field(description="来源追溯批号")
+    pos_start: int = Field(ge=1, description="取货位置闭区间起点（含）")
+    pos_end: int = Field(ge=1, description="取货位置闭区间止点（含）")
+
+
+class PackIn(Strict):
+    pack_no: str = Field(min_length=1, description="配箱单号（幂等键）")
+    lines: list[PackLineIn] = Field(min_length=1,
+                                    description="按装入顺序登记的来源批号及位置区间")
+    batch_no: Optional[str] = Field(default=None,
+                                    description="新箱批号；缺省用配箱单号")
+
+
+class RecallIn(Strict):
+    notice_no: str = Field(min_length=1, description="召回通知号（幂等键）")
+    origin_batch_id: int = Field(description="最初入库批号")
+    pos_start: int = Field(ge=1, description="该入库批位置闭区间起点（含）")
+    pos_end: int = Field(ge=1, description="该入库批位置闭区间止点（含）")
 
 
 class ReservationIn(Strict):
@@ -251,7 +274,8 @@ def create_app(db_path: str) -> FastAPI:
     # ---------------- 站点发放后台（单场；仅供后台，不进入公示） ----------------
     @app.post("/counter/stock-batches", status_code=201)
     def counter_add_stock(b: StockBatchIn):
-        return counter.create_stock_batch(db, b.material_id, b.qty, b.plot_ids)
+        return counter.create_stock_batch(db, b.material_id, b.qty, b.plot_ids,
+                                          b.traceable)
 
     @app.get("/counter/stock-batches")
     def counter_list_stock():
@@ -302,6 +326,45 @@ def create_app(db_path: str) -> FastAPI:
     @app.get("/counter/deliveries/{delivery_no}")
     def counter_get_delivery(delivery_no: str):
         return counter.get_delivery(db, delivery_no)
+
+    # ---------------- 配箱与定向召回后台（仅供后台，不进入公示） ----------------
+    @app.post("/counter/packs", status_code=201)
+    def counter_create_pack(p: PackIn, response: Response):
+        result, replayed = recall.create_pack(
+            db, p.pack_no, [l.model_dump() for l in p.lines], p.batch_no)
+        if replayed:
+            response.status_code = 200
+            result["idempotent_replay"] = True
+        return result
+
+    @app.get("/counter/packs")
+    def counter_list_packs():
+        return recall.list_packs(db)
+
+    @app.get("/counter/packs/{pack_no}")
+    def counter_get_pack(pack_no: str):
+        return recall.get_pack(db, pack_no)
+
+    @app.post("/counter/recalls", status_code=201)
+    def counter_create_recall(r: RecallIn, response: Response):
+        result, replayed = recall.create_recall(
+            db, r.notice_no, r.origin_batch_id, r.pos_start, r.pos_end)
+        if replayed:
+            response.status_code = 200
+            result["idempotent_replay"] = True
+        return result
+
+    @app.get("/counter/recalls")
+    def counter_list_recalls():
+        return recall.list_recalls(db)
+
+    @app.get("/counter/recalls/{notice_no}")
+    def counter_get_recall(notice_no: str):
+        return recall.get_recall(db, notice_no)
+
+    @app.post("/counter/recalls/{notice_no}/lift")
+    def counter_lift_recall(notice_no: str):
+        return recall.lift_recall(db, notice_no)
 
     # ---------------- 专项资金报销结算（仅供后台，不进入公示） ----------------
     @app.post("/reimbursement/accounts", status_code=201)
